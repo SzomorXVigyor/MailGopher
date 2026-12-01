@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -49,6 +53,20 @@ func TestValidateAccounts(t *testing.T) {
 				{Host: "", Port: "587", User: "a@example.com", LimitPerHour: 10},
 			},
 			wantErr: true,
+		},
+		{
+			name: "non-email login without from rejected",
+			accounts: []SMTPAccount{
+				{Host: "smtp.example.com", Port: "587", User: "apikey", LimitPerHour: 10},
+			},
+			wantErr: true,
+		},
+		{
+			name: "non-email login with from accepted",
+			accounts: []SMTPAccount{
+				{Host: "smtp.example.com", Port: "587", User: "apikey", From: "noreply@example.com", LimitPerHour: 10},
+			},
+			wantErr: false,
 		},
 		{
 			name: "valid account accepted",
@@ -216,5 +234,81 @@ func TestHandleSendValidationAndFanout(t *testing.T) {
 	handleSend(rec, httptest.NewRequest(http.MethodPost, "/send", bytes.NewBufferString(`{"destination":["c@x.com"],"subject":"Alert","content":"Hi"}`)))
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when full, got %d", rec.Code)
+	}
+}
+
+// TestSendEmailWireFormat runs sendEmail against a minimal in-process SMTP
+// server and checks what actually goes over the wire: the EHLO name and the
+// Message-ID must both carry the sender's domain, and an HTML body must be
+// sent as an alternative to the plain text, not instead of it.
+func TestSendEmailWireFormat(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var helo, data string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		r := bufio.NewReader(c)
+		fmt.Fprint(c, "220 fake ESMTP\r\n")
+		inData := false
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			switch {
+			case inData && line == ".\r\n":
+				inData = false
+				fmt.Fprint(c, "250 ok\r\n")
+			case inData:
+				data += line
+			case strings.HasPrefix(line, "EHLO"), strings.HasPrefix(line, "HELO"):
+				helo = strings.TrimSpace(line)
+				fmt.Fprint(c, "250 fake\r\n")
+			case strings.HasPrefix(line, "DATA"):
+				inData = true
+				fmt.Fprint(c, "354 go ahead\r\n")
+			case strings.HasPrefix(line, "QUIT"):
+				fmt.Fprint(c, "221 bye\r\n")
+				return
+			default:
+				fmt.Fprint(c, "250 ok\r\n")
+			}
+		}
+	}()
+
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+	acc := SMTPAccount{Host: host, Port: port, User: "apikey", From: "noreply@example.com", LimitPerHour: 1}
+	job := EmailJob{To: "u1@local", Subject: "s1", Content: "plain body", HTML: "<p>html body</p>", ID: "JOBID"}
+	if err := sendEmail(acc, job); err != nil {
+		t.Fatalf("sendEmail: %v", err)
+	}
+	<-done
+
+	if helo != "EHLO example.com" {
+		t.Errorf("greeting = %q, want %q", helo, "EHLO example.com")
+	}
+	for _, want := range []string{
+		"Message-ID: <JOBID@example.com>",
+		"<noreply@example.com>",
+		"multipart/alternative",
+		"plain body",
+		"<p>html body</p>",
+	} {
+		if !strings.Contains(data, want) {
+			t.Errorf("message is missing %q:\n%s", want, data)
+		}
+	}
+	if strings.Index(data, "plain body") > strings.Index(data, "<p>html body</p>") {
+		t.Error("plain text part must come before the HTML alternative")
 	}
 }

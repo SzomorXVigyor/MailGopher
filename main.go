@@ -1,5 +1,6 @@
 // Package main implements MailGopher, a lightweight HTTP microservice for
-// queuing and sending plain-text emails over SMTP.
+// queuing and sending emails (plain text, optionally with an HTML alternative)
+// over SMTP.
 //
 // The service accepts JSON payloads on POST /send, distributes jobs evenly
 // across one dedicated goroutine per configured SMTP account, and paces each
@@ -15,6 +16,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -32,7 +34,8 @@ import (
 )
 
 // EmailRequest is the JSON body expected by the POST /send endpoint.
-// All three fields are required; omitting any one returns 400 Bad Request.
+// Destination, Subject and Content are required; omitting any one returns
+// 400 Bad Request.
 // It is decoded from the HTTP request and then fanned out into one [EmailJob]
 // per address before being placed on a worker queue.
 type EmailRequest struct {
@@ -45,6 +48,10 @@ type EmailRequest struct {
 
 	// Content is the plain-text email body.
 	Content string `json:"content"`
+
+	// HTML is an optional HTML rendering of the same message. When set, the
+	// email is sent as multipart/alternative with Content as the fallback.
+	HTML string `json:"html"`
 }
 
 // EmailJob is the internal unit of work that travels through a worker queue.
@@ -59,6 +66,14 @@ type EmailJob struct {
 
 	// Content is the plain-text email body, copied from the originating [EmailRequest].
 	Content string
+
+	// HTML is the optional HTML alternative, copied from the originating [EmailRequest].
+	HTML string
+
+	// ID is the random left-hand side of the Message-ID header. It is fixed
+	// when the job is created so a retried send keeps the same Message-ID and
+	// the receiving server can recognise it as a duplicate.
+	ID string
 
 	// RetriesLeft tracks how many send attempts remain before this job is
 	// permanently dropped. It is set to [maxRetries] on creation and
@@ -76,8 +91,14 @@ type SMTPAccount struct {
 	// Port is the SMTP server port as a string (e.g. "587").
 	Port string `json:"port"`
 
-	// User is the SMTP login username, also used as the From address.
+	// User is the SMTP login username, also used as the From address unless
+	// From is set.
 	User string `json:"user"`
+
+	// From is the sender address. It is only needed when the login is not an
+	// email address, as with most transactional providers (SES, Postmark,
+	// Resend, ...). Defaults to User.
+	From string `json:"from"`
 
 	// Pass is the SMTP login password.
 	Pass string `json:"pass"`
@@ -92,6 +113,22 @@ type SMTPAccount struct {
 	// Use true for port 465 (SMTPS) and false for port 587 (STARTTLS).
 	// Defaults to false when omitted from the JSON configuration.
 	SSL bool `json:"ssl"`
+}
+
+// sender returns the address used for the From header.
+func (a SMTPAccount) sender() string {
+	if a.From != "" {
+		return a.From
+	}
+	return a.User
+}
+
+// domain returns the sender's domain. It names this client in the SMTP
+// EHLO and is the right-hand side of every Message-ID; gomail's defaults
+// ("localhost" and no Message-ID at all) are both scored as spam signals.
+func (a SMTPAccount) domain() string {
+	s := a.sender()
+	return s[strings.LastIndexByte(s, '@')+1:]
 }
 
 // workerHandle groups the per-account job channel with the WaitGroup that
@@ -178,11 +215,30 @@ func validateAccounts(accounts []SMTPAccount) error {
 		if strings.TrimSpace(acc.User) == "" {
 			return fmt.Errorf("account[%d]: user is required", i)
 		}
+		if s := acc.sender(); !validSender(s) {
+			return fmt.Errorf("account[%d] (%s): sender %q is not an email address; set \"from\" when the login is not one", i, acc.User, s)
+		}
 		if acc.LimitPerHour < 1 {
 			return fmt.Errorf("account[%d] (%s): limit_per_hour must be >= 1, got %d", i, acc.User, acc.LimitPerHour)
 		}
 	}
 	return nil
+}
+
+// validSender reports whether s is a bare local@domain address. The domain
+// ends up in the EHLO line and the Message-ID, so it is restricted to hostname
+// characters.
+func validSender(s string) bool {
+	at := strings.LastIndexByte(s, '@')
+	if at < 1 || at == len(s)-1 {
+		return false
+	}
+	for _, r := range s[at+1:] {
+		if !(r == '.' || r == '-' || r >= '0' && r <= '9' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z') {
+			return false
+		}
+	}
+	return !strings.ContainsAny(s[:at], " <>\r\n")
 }
 
 // main is the service entry point. It parses configuration, starts one worker
@@ -360,6 +416,8 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 			To:          addr,
 			Subject:     req.Subject,
 			Content:     req.Content,
+			HTML:        req.HTML,
+			ID:          rand.Text(),
 			RetriesLeft: maxRetries,
 		}
 		if !dispatch(job) {
@@ -462,6 +520,10 @@ func worker(acc SMTPAccount, h *workerHandle, shutdownCh <-chan struct{}) {
 // [handleSend]), set directly as the To header so the remote SMTP server
 // counts it as exactly one outgoing email.
 //
+// Every message carries a Message-ID on the sender's domain, and the dialler
+// introduces itself in EHLO with that same domain rather than "localhost".
+// When job.HTML is set the message is multipart/alternative, plain text first.
+//
 // The dialler is configured for implicit TLS when acc.SSL is true (port 465),
 // or a plain connection upgraded via STARTTLS when false (port 587). The SSL
 // field defaults to false, so existing configurations that omit it are
@@ -477,16 +539,21 @@ func sendEmail(acc SMTPAccount, job EmailJob) error {
 
 	name := os.Getenv("NAME")
 	if name == "" {
-		name = acc.User
+		name = acc.sender()
 	}
 
 	m := gomail.NewMessage()
-	m.SetHeader("From", m.FormatAddress(acc.User, name))
+	m.SetHeader("From", m.FormatAddress(acc.sender(), name))
 	m.SetHeader("To", job.To)
 	m.SetHeader("Subject", job.Subject)
+	m.SetHeader("Message-ID", "<"+job.ID+"@"+acc.domain()+">")
 	m.SetBody("text/plain", job.Content)
+	if job.HTML != "" {
+		m.AddAlternative("text/html", job.HTML)
+	}
 
 	d := gomail.NewDialer(acc.Host, port, acc.User, acc.Pass)
 	d.SSL = acc.SSL
+	d.LocalName = acc.domain()
 	return d.DialAndSend(m)
 }
