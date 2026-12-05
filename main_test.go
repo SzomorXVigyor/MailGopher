@@ -237,6 +237,136 @@ func TestHandleSendValidationAndFanout(t *testing.T) {
 	}
 }
 
+func TestHandleSendRecipientValidationBodyLimitAtomic503AndShutdown(t *testing.T) {
+	origWorkers := workers
+	origMaxRetries := maxRetries
+	dispatchMu.Lock()
+	origShuttingDown := shuttingDown
+	shuttingDown = false
+	dispatchMu.Unlock()
+	t.Cleanup(func() {
+		workers = origWorkers
+		maxRetries = origMaxRetries
+		dispatchMu.Lock()
+		shuttingDown = origShuttingDown
+		dispatchMu.Unlock()
+	})
+
+	maxRetries = 2
+	h := &workerHandle{queue: make(chan EmailJob, 2), user: "sender@local"}
+	workers = []*workerHandle{h}
+
+	// 1. Invalid recipient addresses return 400 and enqueue nothing (even if an earlier address was valid).
+	for _, body := range []string{
+		`{"destination":[""],"subject":"s","content":"c"}`,
+		`{"destination":["not-an-email"],"subject":"s","content":"c"}`,
+		`{"destination":["a@x.com, b@y.com"],"subject":"s","content":"c"}`,
+		`{"destination":["good@x.com","bad-addr"],"subject":"s","content":"c"}`,
+	} {
+		rec := httptest.NewRecorder()
+		handleSend(rec, httptest.NewRequest(http.MethodPost, "/send", bytes.NewBufferString(body)))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("body %s: expected 400, got %d", body, rec.Code)
+		}
+		if len(h.queue) != 0 {
+			t.Fatalf("body %s: expected 0 queued jobs after 400, got %d", body, len(h.queue))
+		}
+	}
+
+	// 2. Oversized request body returns 413 Request Entity Too Large.
+	bigContent := strings.Repeat("a", maxRequestBodyBytes+1024)
+	bigBody := fmt.Sprintf(`{"destination":["a@x.com"],"subject":"s","content":%q}`, bigContent)
+	rec := httptest.NewRecorder()
+	handleSend(rec, httptest.NewRequest(http.MethodPost, "/send", bytes.NewBufferString(bigBody)))
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d", rec.Code)
+	}
+
+	// 3. Atomic 503: 3 destinations against queue capacity 2 must enqueue ZERO jobs (safe to retry).
+	rec = httptest.NewRecorder()
+	handleSend(rec, httptest.NewRequest(http.MethodPost, "/send", bytes.NewBufferString(`{"destination":["a@x.com","b@x.com","c@x.com"],"subject":"s","content":"c"}`)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 when batch exceeds capacity, got %d", rec.Code)
+	}
+	if len(h.queue) != 0 {
+		t.Fatalf("expected 0 queued jobs after atomic 503, got %d", len(h.queue))
+	}
+
+	// 4. Shutdown gate: once shuttingDown=true, handleSend returns 503 and does not touch h.wg or h.queue.
+	dispatchMu.Lock()
+	shuttingDown = true
+	dispatchMu.Unlock()
+	rec = httptest.NewRecorder()
+	handleSend(rec, httptest.NewRequest(http.MethodPost, "/send", bytes.NewBufferString(`{"destination":["a@x.com"],"subject":"s","content":"c"}`)))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 during shutdown, got %d", rec.Code)
+	}
+	if len(h.queue) != 0 {
+		t.Fatalf("expected 0 queued jobs during shutdown, got %d", len(h.queue))
+	}
+}
+
+func TestWorkerExactRetryCount(t *testing.T) {
+	origSend := sendEmailFn
+	origWindow := rateWindow
+	t.Cleanup(func() {
+		sendEmailFn = origSend
+		rateWindow = origWindow
+	})
+	rateWindow = 5 * time.Millisecond
+
+	for _, tc := range []struct {
+		retries      int
+		wantAttempts int32
+	}{
+		{retries: 0, wantAttempts: 1},
+		{retries: 1, wantAttempts: 2},
+		{retries: 3, wantAttempts: 4},
+	} {
+		var attempts atomic.Int32
+		sendEmailFn = func(acc SMTPAccount, job EmailJob) error {
+			attempts.Add(1)
+			return errors.New("always fail")
+		}
+		acc := SMTPAccount{Host: "smtp.local", Port: "587", User: "sender@local", LimitPerHour: 100}
+		h := &workerHandle{queue: make(chan EmailJob, 4), user: acc.User}
+		shutdownCh := make(chan struct{})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			worker(acc, h, shutdownCh)
+		}()
+
+		h.wg.Add(1)
+		h.queue <- EmailJob{To: "u@local", Subject: "s", Content: "c", ID: "id", RetriesLeft: tc.retries}
+		h.wg.Wait()
+		close(shutdownCh)
+		<-done
+
+		if got := attempts.Load(); got != tc.wantAttempts {
+			t.Fatalf("MAX_RETRIES=%d: got %d total attempts, want %d", tc.retries, got, tc.wantAttempts)
+		}
+	}
+}
+
+func TestParseEnvInt(t *testing.T) {
+	t.Setenv("TEST_MG_INT", "")
+	if got, err := parseEnvInt("TEST_MG_INT", 3, 0); err != nil || got != 3 {
+		t.Fatalf("default: got (%d, %v), want (3, nil)", got, err)
+	}
+	t.Setenv("TEST_MG_INT", "0")
+	if got, err := parseEnvInt("TEST_MG_INT", 3, 0); err != nil || got != 0 {
+		t.Fatalf("zero allowed: got (%d, %v), want (0, nil)", got, err)
+	}
+	if _, err := parseEnvInt("TEST_MG_INT", 100, 1); err == nil {
+		t.Fatal("expected error when value < minVal")
+	}
+	t.Setenv("TEST_MG_INT", "notanint")
+	if _, err := parseEnvInt("TEST_MG_INT", 3, 0); err == nil {
+		t.Fatal("expected error for non-integer env")
+	}
+}
+
 // TestSendEmailWireFormat runs sendEmail against a minimal in-process SMTP
 // server and checks what actually goes over the wire: the EHLO name and the
 // Message-ID must both carry the sender's domain, and an HTML body must be

@@ -1,7 +1,7 @@
 # ==========================================
 # Stage 1: Build Stage
 # ==========================================
-FROM golang:1.26.2-alpine3.23 AS builder
+FROM golang:1.26.11-alpine3.23 AS builder
 
 # Set the working directory inside the container
 WORKDIR /app
@@ -34,6 +34,9 @@ COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 
 # Copy the compiled, statically-linked binary from the builder stage
 COPY --from=builder /app/mailer-service /mailer-service
+
+# Run as unprivileged nobody user inside scratch image
+USER 65534:65534
 
 # Expose the default port (matches the default PORT env var)
 EXPOSE 8080

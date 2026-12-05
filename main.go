@@ -18,9 +18,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/mail"
 	"os"
 	"os/signal"
 	"strconv"
@@ -33,6 +35,8 @@ import (
 	"gopkg.in/gomail.v2"
 )
 
+const maxRequestBodyBytes = 1 << 20 // 1 MiB
+
 // EmailRequest is the JSON body expected by the POST /send endpoint.
 // Destination, Subject and Content are required; omitting any one returns
 // 400 Bad Request.
@@ -40,7 +44,7 @@ import (
 // per address before being placed on a worker queue.
 type EmailRequest struct {
 	// Destination holds one or more recipient addresses. Each address is
-	// converted into a separate [EmailJob] by [handleSend].
+	// validated and converted into a separate [EmailJob] by [handleSend].
 	Destination []string `json:"destination"`
 
 	// Subject is the email subject line.
@@ -75,9 +79,9 @@ type EmailJob struct {
 	// the receiving server can recognise it as a duplicate.
 	ID string
 
-	// RetriesLeft tracks how many send attempts remain before this job is
-	// permanently dropped. It is set to [maxRetries] on creation and
-	// decremented on each failure.
+	// RetriesLeft tracks how many retry attempts remain after a failed send
+	// before this job is permanently dropped. It is set to [maxRetries] on
+	// creation and decremented on each retry.
 	RetriesLeft int
 }
 
@@ -109,8 +113,8 @@ type SMTPAccount struct {
 	LimitPerHour int `json:"limit_per_hour"`
 
 	// SSL controls whether the connection is opened with implicit TLS (true)
-	// or with a plain connection that is upgraded via STARTTLS (false).
-	// Use true for port 465 (SMTPS) and false for port 587 (STARTTLS).
+	// or with a plain connection that is opportunistically upgraded via
+	// STARTTLS (false). Use true for port 465 (SMTPS) and false for port 587.
 	// Defaults to false when omitted from the JSON configuration.
 	SSL bool `json:"ssl"`
 }
@@ -151,15 +155,24 @@ type workerHandle struct {
 }
 
 // workers holds one handle per configured SMTP account. It is written once
-// during startup and then read concurrently by dispatch, so no mutex is needed.
+// during startup and then read concurrently by dispatchBatch.
 var workers []*workerHandle
 
-// robin is an atomically incremented counter used by dispatch to assign jobs
-// to workers in a round-robin fashion without requiring a lock.
+// dispatchMu serializes non-blocking queue sends (atomic batch dispatch,
+// worker retry re-enqueue, and shutdown gating) so multi-recipient requests
+// never partially enqueue on 503 and late HTTP handlers cannot enqueue after
+// shutdownCh closes.
+var (
+	dispatchMu   sync.Mutex
+	shuttingDown bool
+)
+
+// robin is an atomically incremented counter used by dispatchBatch to assign
+// jobs to workers in a round-robin fashion.
 var robin atomic.Uint64
 
-// maxRetries is the number of times a failed send is retried before the job
-// is permanently dropped. It is set once during startup from MAX_RETRIES.
+// maxRetries is the number of times a failed send is retried after the initial
+// attempt before the job is permanently dropped. Set once from MAX_RETRIES.
 var maxRetries int
 
 // sendEmailFn points to the SMTP delivery implementation; overridden in tests.
@@ -196,6 +209,18 @@ func setupLogger() {
 		handler = slog.NewJSONHandler(os.Stdout, opts)
 	}
 	slog.SetDefault(slog.New(handler))
+}
+
+func parseEnvInt(key string, defaultVal, minVal int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return defaultVal, nil
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < minVal {
+		return 0, fmt.Errorf("invalid %s value %q (must be integer >= %d)", key, raw, minVal)
+	}
+	return parsed, nil
 }
 
 // validateAccounts checks that at least one SMTP account is configured and
@@ -264,29 +289,20 @@ func main() {
 		os.Exit(1)
 	}
 
-	maxRetries = 3
-	if retriesEnv := os.Getenv("MAX_RETRIES"); retriesEnv != "" {
-		if parsed, err := strconv.Atoi(retriesEnv); err == nil && parsed >= 0 {
-			maxRetries = parsed
-		} else {
-			slog.Warn("Invalid MAX_RETRIES value, using default", "default", maxRetries, "provided", retriesEnv)
-		}
-	}
-
-	slog.Info("Configuration loaded", "max_retries", maxRetries, "account_count", len(accounts))
-
-	workerQueueSize := os.Getenv("WORKER_QUEUE_SIZE")
-	if workerQueueSize == "" {
-		workerQueueSize = "100"
-	}
-	queueSize, err := strconv.Atoi(workerQueueSize)
+	var err error
+	maxRetries, err = parseEnvInt("MAX_RETRIES", 3, 0)
 	if err != nil {
-		slog.Error("Invalid WORKER_QUEUE_SIZE value", "error", err)
+		slog.Error("Invalid configuration", "error", err)
 		os.Exit(1)
 	}
-	if queueSize < 1 {
-		queueSize = 1
+
+	queueSize, err := parseEnvInt("WORKER_QUEUE_SIZE", 100, 1)
+	if err != nil {
+		slog.Error("Invalid configuration", "error", err)
+		os.Exit(1)
 	}
+
+	slog.Info("Configuration loaded", "max_retries", maxRetries, "worker_queue_size", queueSize, "account_count", len(accounts))
 
 	shutdownCh := make(chan struct{})
 	var workersDone sync.WaitGroup
@@ -310,7 +326,7 @@ func main() {
 	mux.HandleFunc("/send", handleSend)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("ok\n"))
+		_, _ = w.Write([]byte("ok\n"))
 	})
 
 	port := os.Getenv("PORT")
@@ -319,8 +335,12 @@ func main() {
 	}
 
 	srv := &http.Server{
-		Addr:    ":" + port,
-		Handler: mux,
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -339,8 +359,15 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
-		slog.Error("HTTP server shutdown error", "error", err)
+		slog.Error("HTTP server shutdown error; closing remaining connections", "error", err)
+		_ = srv.Close()
 	}
+
+	// Atomically stop accepting new dispatches BEFORE closing shutdownCh so no
+	// late HTTP handler can increment h.wg or enqueue after workers exit.
+	dispatchMu.Lock()
+	shuttingDown = true
+	dispatchMu.Unlock()
 
 	// Signal workers to exit once their queues are empty. Keeping h.queue open
 	// ensures in-flight retries can safely re-enqueue without panicking.
@@ -354,53 +381,73 @@ func main() {
 	slog.Info("All queued emails processed. Service exiting gracefully.")
 }
 
-// dispatch places req into the queue of the next worker selected by
-// round-robin. If that worker's queue is full it tries each remaining worker
-// in order before giving up.
-//
-// It returns true when the job was accepted and false when every worker queue
-// is full, indicating the caller should respond with 503 Service Unavailable.
-// When true is returned, the relevant worker's WaitGroup is incremented so
-// the job is tracked for graceful shutdown.
-func dispatch(req EmailJob) bool {
-	n := uint64(len(workers))
-	start := robin.Add(1) - 1
-	for i := uint64(0); i < n; i++ {
-		h := workers[(start+i)%n]
-		h.wg.Add(1)
-		select {
-		case h.queue <- req:
-			return true
-		default:
-			// This worker's queue is full; revert WaitGroup and try the next one.
-			h.wg.Done()
-		}
+// dispatchBatch atomically enqueues every job in jobs across workers via
+// round-robin. If the service is shutting down or total remaining buffer space
+// across all workers is less than len(jobs), zero jobs are enqueued and false
+// is returned so the caller can safely retry after receiving 503.
+func dispatchBatch(jobs []EmailJob) bool {
+	dispatchMu.Lock()
+	defer dispatchMu.Unlock()
+
+	if shuttingDown || len(workers) == 0 {
+		return false
 	}
-	return false
+
+	totalFree := 0
+	for _, h := range workers {
+		totalFree += cap(h.queue) - len(h.queue)
+	}
+	if totalFree < len(jobs) {
+		return false
+	}
+
+	n := uint64(len(workers))
+	for _, job := range jobs {
+		start := robin.Add(1) - 1
+		for i := uint64(0); i < n; i++ {
+			h := workers[(start+i)%n]
+			h.wg.Add(1)
+			select {
+			case h.queue <- job:
+				goto nextJob
+			default:
+				h.wg.Done()
+			}
+		}
+		// Unreachable because dispatchMu serializes all senders and totalFree >= len(jobs).
+		return false
+	nextJob:
+	}
+	return true
 }
 
 // handleSend is the HTTP handler for POST /send. It decodes an [EmailRequest]
-// from the JSON body, validates that all required fields are present, and
-// fans the request out into one individual job per destination address so that
-// each send counts as exactly one outgoing email on the remote SMTP server.
-//
-// If any individual job cannot be queued (all worker queues full) the handler
-// stops immediately and responds with 503; jobs that were already enqueued in
-// that same request are not rolled back.
+// from the JSON body, validates all required fields and recipient addresses,
+// and atomically fans the request out into one individual job per destination
+// address so that each send counts as exactly one outgoing email on the remote
+// SMTP server.
 //
 // Possible responses:
-//   - 202 Accepted            - all per-destination jobs successfully queued.
-//   - 400 Bad Request         - malformed JSON or missing required fields.
-//   - 405 Method Not Allowed  - request was not a POST.
-//   - 503 Service Unavailable - a worker queue is full mid-fanout.
+//   - 202 Accepted              - all per-destination jobs successfully queued.
+//   - 400 Bad Request           - malformed JSON, missing fields, or invalid recipient address.
+//   - 405 Method Not Allowed    - request was not a POST.
+//   - 413 Request Entity Too Large - JSON payload exceeded maxRequestBodyBytes.
+//   - 503 Service Unavailable   - insufficient queue capacity (zero jobs enqueued; safe to retry).
 func handleSend(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+
 	var req EmailRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "Request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "Invalid JSON payload", http.StatusBadRequest)
 		return
 	}
@@ -409,27 +456,54 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fan out: convert each destination address into its own EmailJob so the
-	// remote SMTP server counts every send individually.
-	for _, addr := range req.Destination {
-		job := EmailJob{
-			To:          addr,
+	jobs := make([]EmailJob, 0, len(req.Destination))
+	for _, rawAddr := range req.Destination {
+		trimmed := strings.TrimSpace(rawAddr)
+		parsed, err := mail.ParseAddress(trimmed)
+		if err != nil || parsed.Address == "" || strings.ContainsAny(parsed.Address, "\r\n") {
+			http.Error(w, fmt.Sprintf("Invalid destination address: %q", rawAddr), http.StatusBadRequest)
+			return
+		}
+		jobs = append(jobs, EmailJob{
+			To:          parsed.Address,
 			Subject:     req.Subject,
 			Content:     req.Content,
 			HTML:        req.HTML,
 			ID:          rand.Text(),
 			RetriesLeft: maxRetries,
-		}
-		if !dispatch(job) {
-			slog.Warn("Service unavailable: all worker queues are full")
-			http.Error(w, "Service unavailable: queue is full", http.StatusServiceUnavailable)
-			return
-		}
+		})
 	}
 
-	slog.Debug("Jobs successfully queued", "subject", req.Subject, "destinations", len(req.Destination))
+	if !dispatchBatch(jobs) {
+		slog.Warn("Service unavailable: insufficient worker queue capacity", "destinations", len(jobs))
+		http.Error(w, "Service unavailable: queue is full", http.StatusServiceUnavailable)
+		return
+	}
+
+	slog.Debug("Jobs successfully queued", "destinations", len(jobs))
 	w.WriteHeader(http.StatusAccepted)
-	w.Write([]byte("ok\n"))
+	_, _ = w.Write([]byte("ok\n"))
+}
+
+// nextJob returns the next queued job, prioritizing draining queue before
+// exiting when shutdownCh is closed.
+func nextJob(queue <-chan EmailJob, shutdownCh <-chan struct{}) (EmailJob, bool) {
+	select {
+	case job := <-queue:
+		return job, true
+	default:
+	}
+	select {
+	case job := <-queue:
+		return job, true
+	case <-shutdownCh:
+		select {
+		case job := <-queue:
+			return job, true
+		default:
+			return EmailJob{}, false
+		}
+	}
 }
 
 // worker is the per-account send loop. It exclusively consumes jobs from
@@ -437,7 +511,7 @@ func handleSend(w http.ResponseWriter, r *http.Request) {
 // acc.LimitPerHour: an idle worker sends the first email immediately, and
 // subsequent sends wait until the per-email interval has elapsed.
 //
-// On send failure the job's RetriesLeft counter is decremented and the job is
+// On send failure, if RetriesLeft > 0 the counter is decremented and the job is
 // re-enqueued into the same worker's queue via a non-blocking select so that
 // retry attempts consume budget from the correct account. Because h.queue is
 // never closed, retries during shutdown never panic.
@@ -448,64 +522,58 @@ func worker(acc SMTPAccount, h *workerHandle, shutdownCh <-chan struct{}) {
 	var nextAllowed time.Time
 
 	for {
-		var job EmailJob
-		// Prioritize draining queued jobs before checking shutdownCh.
-		select {
-		case j := <-h.queue:
-			job = j
-		default:
-			select {
-			case j := <-h.queue:
-				job = j
-			case <-shutdownCh:
-				select {
-				case j := <-h.queue:
-					job = j
-				default:
-					return
-				}
-			}
+		job, ok := nextJob(h.queue, shutdownCh)
+		if !ok {
+			return
 		}
 
 		if !nextAllowed.IsZero() {
 			if wait := time.Until(nextAllowed); wait > 0 {
-				timer := time.NewTimer(wait)
-				<-timer.C
+				time.Sleep(wait)
 			}
 		}
 		nextAllowed = time.Now().Add(interval)
 
 		err := sendEmailFn(acc, job)
 		if err != nil {
-			job.RetriesLeft--
 			if job.RetriesLeft > 0 {
+				job.RetriesLeft--
 				slog.Warn("Failed to send email, requeuing",
 					"worker", acc.User,
-					"subject", job.Subject,
+					"job_id", job.ID,
 					"retries_left", job.RetriesLeft,
 					"error", err.Error())
 
+				dispatchMu.Lock()
+				var requeued bool
 				select {
 				case h.queue <- job:
-					// Re-queued successfully; WaitGroup counter remains open.
+					requeued = true
 				default:
-					// Queue is full — drop the job.
+				}
+				dispatchMu.Unlock()
+
+				if !requeued {
 					slog.Error("Could not requeue email, dropping",
 						"worker", acc.User,
-						"subject", job.Subject,
+						"job_id", job.ID,
 						"retries_left", job.RetriesLeft)
 					h.wg.Done()
 				}
 			} else {
 				slog.Error("Permanently failed to send email after max retries",
 					"worker", acc.User,
-					"subject", job.Subject,
+					"job_id", job.ID,
 					"error", err.Error())
 				h.wg.Done()
 			}
 		} else {
 			slog.Info("Email sent successfully",
 				"worker", acc.User,
+				"job_id", job.ID)
+			slog.Debug("Email delivery details",
+				"worker", acc.User,
+				"job_id", job.ID,
 				"subject", job.Subject,
 				"to", job.To)
 			h.wg.Done()
@@ -525,9 +593,9 @@ func worker(acc SMTPAccount, h *workerHandle, shutdownCh <-chan struct{}) {
 // When job.HTML is set the message is multipart/alternative, plain text first.
 //
 // The dialler is configured for implicit TLS when acc.SSL is true (port 465),
-// or a plain connection upgraded via STARTTLS when false (port 587). The SSL
-// field defaults to false, so existing configurations that omit it are
-// unaffected.
+// or a plain connection opportunistically upgraded via STARTTLS when false
+// (port 587). The SSL field defaults to false, so existing configurations that
+// omit it are unaffected.
 //
 // It returns the first error encountered during dialling or sending, or nil on
 // success.

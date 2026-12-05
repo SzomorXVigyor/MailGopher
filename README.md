@@ -1,6 +1,10 @@
 # MailGopher - An Email Sender Microservice
 
-A lightweight microservice for queuing and sending emails (plain text, optionally with an HTML alternative) over SMTP, written in Go. It accepts HTTP requests, fans them out into individual per-recipient jobs, and processes each job in the background across multiple SMTP accounts - respecting strict hourly rate limits, handling automatic retries on failure, and shutting down gracefully without data loss.
+A lightweight microservice for queuing and sending emails (plain text, optionally with an HTML alternative) over SMTP, written in Go. It accepts HTTP requests on a trusted internal network, fans them out atomically into individual per-recipient jobs, and processes each job in the background across multiple SMTP accounts - respecting strict hourly rate limits, handling automatic retries on failure, and draining queued jobs on shutdown.
+
+> **Network & Persistence Notes:**
+> - **No built-in HTTP authentication:** MailGopher is designed to run on a private/internal network (e.g. an internal Docker network) and should not be exposed directly to the public internet.
+> - **In-memory queue:** Queued jobs are held in memory only. On `SIGTERM`/`SIGINT`, MailGopher stops accepting new requests and drains remaining queues at each account's rate limit, bounded by your container runtime's stop timeout (`docker stop --time` / `stop_grace_period`). Any jobs still queued when `SIGKILL` arrives are lost.
 
 ## Features
 
@@ -10,8 +14,8 @@ A lightweight microservice for queuing and sending emails (plain text, optionall
 - **Deliverability-friendly headers:** every message gets an RFC 5322 `Message-ID` on the sender's domain (stable across retries), and the SMTP client introduces itself with that domain in `EHLO` instead of `localhost`.
 - **HTML with plain-text fallback:** pass `html` next to `content` and the message goes out as `multipart/alternative`.
 - **SSL / STARTTLS support:** each account can independently use implicit TLS (port 465) or STARTTLS (port 587).
-- **Automatic retry:** failed deliveries are re-queued into the same worker's queue and retried up to `MAX_RETRIES` times before being permanently dropped.
-- **Graceful shutdown:** on SIGTERM/SIGINT the HTTP listener closes first (no new requests accepted), then the service waits for every queued and in-flight job to finish before exiting.
+- **Automatic retry:** failed deliveries are re-queued into the same worker's queue and retried up to `MAX_RETRIES` times after the initial attempt before being permanently dropped (`0` disables retries).
+- **Graceful shutdown:** on SIGTERM/SIGINT the HTTP listener closes first (no new requests accepted), then the service drains queued and in-flight jobs until finished or terminated by the runtime stop grace period.
 
 ## Configuration
 
@@ -98,12 +102,13 @@ Queues an email for sending. Each address in `destination` is enqueued as a sepa
 
 **Responses**
 
-| Status                    | Meaning                                                                          |
-| ------------------------- | -------------------------------------------------------------------------------- |
-| `202 Accepted`            | All per-recipient jobs successfully queued. Response body: `ok`.                 |
-| `400 Bad Request`         | Invalid JSON or one or more required fields are missing.                         |
-| `405 Method Not Allowed`  | Request method was not POST.                                                     |
-| `503 Service Unavailable` | A worker queue is full. Total buffer is ~5000 jobs split evenly across accounts. |
+| Status                         | Meaning                                                                                                                 |
+| ------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| `202 Accepted`                 | All per-recipient jobs successfully queued. Response body: `ok`.                                                        |
+| `400 Bad Request`              | Invalid JSON, missing required fields, or invalid recipient email address.                                              |
+| `405 Method Not Allowed`       | Request method was not POST.                                                                                            |
+| `413 Request Entity Too Large` | Request body exceeded the 1 MiB limit.                                                                                  |
+| `503 Service Unavailable`      | Insufficient queue capacity (`WORKER_QUEUE_SIZE` per account). Atomic: zero jobs from the request are queued; safe to retry. |
 
 ### GET /health
 
